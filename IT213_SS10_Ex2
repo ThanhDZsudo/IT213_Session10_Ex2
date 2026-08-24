@@ -1,0 +1,90 @@
+## 1. Phân Tích Lỗ Hổng Bảo Mật & Lỗi Logic
+
+Đoạn code ban đầu chứa 3 điểm yếu nghiêm trọng, không thể chấp nhận khi đưa lên môi trường Production:
+
+*   **Hardcode API Keys trong mã nguồn:** Việc gắn cứng `public-key` và `secret-key` trực tiếp vào class `LangfuseConfig` là một rủi ro bảo mật cực lớn. Nếu mã nguồn này được đưa lên Git, kẻ gian có thể lấy được key và chiếm quyền kiểm soát hệ thống theo dõi của bạn.
+*   **Rò rỉ dữ liệu nhạy cảm (PII Leakage):** Việc gửi nguyên bản (plain-text) tên người dùng, số tài khoản nhận và số tiền vào log trace vi phạm nghiêm trọng tiêu chuẩn bảo mật thẻ/ngân hàng (như PCI-DSS, GDPR). Dữ liệu này cần được ẩn danh hóa (Masking) trước khi rời khỏi hệ thống nội bộ.
+*   **Thiếu siêu dữ liệu truy vết (Missing Metadata):** Việc không đính kèm `userId` và `sessionId` khiến các log bị phân mảnh. Khi RikkeiPay có hàng ngàn giao dịch/giây, bạn sẽ không thể nhóm các chuỗi hành động của cùng một người dùng lại với nhau để debug khi có sự cố.
+
+---
+
+## 2. Refactor Mã Nguồn Java
+
+Dưới đây là mã nguồn đã được cấu trúc lại, bổ sung PII Masking và trích xuất cấu hình ra bên ngoài.
+
+**`LangfuseConfig.java`**
+```java
+package com.rikkeipay.config;
+
+import io.langfuse.client.LangfuseClient;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration
+@ConfigurationProperties(prefix = "langfuse")
+public class LangfuseConfig {
+    private String publicKey;
+    private String secretKey;
+    private String baseUrl;
+
+    // Getters and Setters cần thiết cho @ConfigurationProperties
+    public void setPublicKey(String publicKey) { this.publicKey = publicKey; }
+    public void setSecretKey(String secretKey) { this.secretKey = secretKey; }
+    public void setBaseUrl(String baseUrl) { this.baseUrl = baseUrl; }
+
+    @Bean
+    public LangfuseClient langfuseClient() {
+        return new LangfuseClient(publicKey, secretKey, baseUrl);
+    }
+}
+```
+
+**`TransferService.java`**
+```java
+package com.rikkeipay.service;
+
+import io.langfuse.client.LangfuseClient;
+import io.langfuse.client.model.Trace;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+@Service
+public class TransferService {
+
+    @Autowired
+    private LangfuseClient langfuseClient;
+
+    public void processTransfer(String userId, String sessionId, String user, String toAccount, double amount) {
+        // 1. PII Masking: Che giấu thông tin nhạy cảm
+        String maskedUser = user.substring(0, 1) + "***";
+        String maskedAccount = "******" + toAccount.substring(toAccount.length() - 3);
+
+        // 2. Gắn đầy đủ Metadata cho Trace
+        Trace trace = langfuseClient.trace(new Trace()
+            .name("bank-transfer")
+            .userId(userId)
+            .sessionId(sessionId)
+            .input("User " + maskedUser + " chuyển tiền cho " + maskedAccount + " số tiền " + amount));
+
+        System.out.println("Processing transfer...");
+        
+        // 3. Output an toàn
+        trace.output("Thành công chuyển khoản " + amount + " từ " + maskedUser + " sang " + maskedAccount);
+    }
+}
+```
+
+---
+
+## 3. Cấu Hình Application.yml
+
+Chúng ta sẽ đưa các thông số nhạy cảm ra file cấu hình, đồng thời khuyến khích sử dụng biến môi trường (Environment Variables) để tiêm giá trị thực tế trên Production.
+
+**`application.yml`**
+```yaml
+langfuse:
+  public-key: ${LANGFUSE_PUBLIC_KEY:pk-lf-default}
+  secret-key: ${LANGFUSE_SECRET_KEY:sk-lf-default}
+  base-url: ${LANGFUSE_BASE_URL:https://cloud.langfuse.com}
+```
